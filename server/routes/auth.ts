@@ -16,7 +16,8 @@ import { ApiError } from '@server/types/error';
 import { getAppVersion } from '@server/utils/appVersion';
 import { getHostname } from '@server/utils/getHostname';
 import axios from 'axios';
-import { Router, type Request } from 'express';
+import type { Request } from 'express';
+import { Router } from 'express';
 import gravatarUrl from 'gravatar-url';
 import net from 'net';
 import * as openIdClient from 'openid-client';
@@ -32,6 +33,15 @@ export const quickConnectSecret = z.object({
     .max(128)
     .regex(/^[A-Fa-f0-9]+$/),
 });
+
+async function saveUserSession(req: Pick<Request, 'session'>, userId: number) {
+  req.session.userId = userId;
+  // express-session only renews the cookie expiry when headers go out, after this save
+  req.session.touch();
+  await new Promise<void>((resolve, reject) =>
+    req.session.save((err) => (err ? reject(err) : resolve()))
+  );
+}
 
 authRoutes.get('/me', isAuthenticated(), async (req, res) => {
   const userRepository = getRepository(User);
@@ -232,10 +242,7 @@ authRoutes.post('/plex', async (req, res, next) => {
       }
     }
 
-    // Set logged in session
-    if (req.session) {
-      req.session.userId = user.id;
-    }
+    await saveUserSession(req, user.id);
 
     return res.status(200).json(user?.filter() ?? {});
   } catch (e) {
@@ -339,17 +346,17 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
     return res.status(500).json({ error: 'No hostname provided.' });
   }
 
-  try {
-    const hostname =
-      settings.jellyfin.ip !== ''
-        ? getHostname()
-        : getHostname({
-            useSsl: body.useSsl,
-            ip: body.hostname,
-            port: body.port,
-            urlBase: body.urlBase,
-          });
+  const hostname =
+    settings.jellyfin.ip !== ''
+      ? getHostname()
+      : getHostname({
+          useSsl: body.useSsl,
+          ip: body.hostname,
+          port: body.port,
+          urlBase: body.urlBase,
+        });
 
+  try {
     // Try to find deviceId that corresponds to jellyfin user, else generate a new one
     let user = await userRepository.findOne({
       where: { jellyfinUsername: body.username },
@@ -586,10 +593,7 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
       }
     }
 
-    // Set logged in session
-    if (req.session) {
-      req.session.userId = user?.id;
-    }
+    await saveUserSession(req, user.id);
 
     return res.status(200).json(user?.filter() ?? {});
   } catch (e) {
@@ -605,12 +609,7 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
             label: 'Auth',
             error: e.errorCode,
             status: e.statusCode,
-            hostname: getHostname({
-              useSsl: body.useSsl,
-              ip: body.hostname,
-              port: body.port,
-              urlBase: body.urlBase,
-            }),
+            hostname,
           }
         );
         return next({
@@ -629,12 +628,7 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
             label: 'Auth',
             error: e.errorCode,
             status: e.statusCode,
-            hostname: getHostname({
-              useSsl: body.useSsl,
-              ip: body.hostname,
-              port: body.port,
-              urlBase: body.urlBase,
-            }),
+            hostname,
           }
         );
         return next({
@@ -898,10 +892,7 @@ authRoutes.post(
         }
       }
 
-      // Set session
-      if (req.session) {
-        req.session.userId = user.id;
-      }
+      await saveUserSession(req, user.id);
 
       return res.status(200).json(user?.filter() ?? {});
     } catch (e) {
@@ -912,7 +903,10 @@ authRoutes.post(
       });
       return next({
         status: e.statusCode || 500,
-        message: ApiErrorCode.InvalidCredentials,
+        message:
+          e instanceof ApiError && e.statusCode >= 400 && e.statusCode < 500
+            ? ApiErrorCode.InvalidCredentials
+            : 'Unable to authenticate.',
       });
     }
   }
@@ -950,10 +944,7 @@ authRoutes.post('/local', async (req, res, next) => {
       });
     }
 
-    // Set logged in session
-    if (user && req.session) {
-      req.session.userId = user.id;
-    }
+    await saveUserSession(req, user.id);
 
     return res.status(200).json(user?.filter() ?? {});
   } catch (e) {
@@ -1434,10 +1425,7 @@ authRoutes.post(
       }
     }
 
-    // Set logged in session and return
-    if (req.session) {
-      req.session.userId = user.id;
-    }
+    await saveUserSession(req, user.id);
 
     // Success!
     return res.sendStatus(204);
