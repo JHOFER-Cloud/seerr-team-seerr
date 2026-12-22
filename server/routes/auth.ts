@@ -4,6 +4,7 @@ import { ApiErrorCode } from '@server/constants/error';
 import { MediaServerType, ServerType } from '@server/constants/server';
 import { UserType } from '@server/constants/user';
 import { getRepository } from '@server/datasource';
+import { LinkedAccount } from '@server/entity/LinkedAccount';
 import { User } from '@server/entity/User';
 import { startJobs } from '@server/job/schedule';
 import { Permission } from '@server/lib/permissions';
@@ -17,7 +18,9 @@ import { getHostname } from '@server/utils/getHostname';
 import axios from 'axios';
 import type { Request } from 'express';
 import { Router } from 'express';
+import gravatarUrl from 'gravatar-url';
 import net from 'net';
+import * as openIdClient from 'openid-client';
 import validator from 'validator';
 import { z } from 'zod';
 
@@ -31,7 +34,7 @@ export const quickConnectSecret = z.object({
     .regex(/^[A-Fa-f0-9]+$/),
 });
 
-async function saveUserSession(req: Request, userId: number) {
+async function saveUserSession(req: Pick<Request, 'session'>, userId: number) {
   req.session.userId = userId;
   // express-session only renews the cookie expiry when headers go out, after this save
   req.session.touch();
@@ -259,6 +262,54 @@ function getUserAvatarUrl(user: User): string {
   return `/avatarproxy/${user.jellyfinUserId}?v=${user.avatarVersion}`;
 }
 
+/**
+ * Reverse of linkJellyfinAccountOnOidcLogin: on a Jellyfin login with no
+ * linked Seerr user, adopt the unlinked Seerr user whose OIDC username matches
+ * the Jellyfin username, instead of creating a duplicate. Skips ambiguous
+ * matches.
+ */
+const linkOidcUserOnJellyfinLogin = async (
+  jellyfinUserId: string,
+  jellyfinUsername?: string
+): Promise<User | null> => {
+  const username = jellyfinUsername?.trim().toLowerCase();
+  const { mediaServerType } = getSettings().main;
+  if (
+    !username ||
+    (mediaServerType !== MediaServerType.JELLYFIN &&
+      mediaServerType !== MediaServerType.EMBY)
+  ) {
+    return null;
+  }
+
+  const userRepository = getRepository(User);
+  const candidates = await userRepository
+    .createQueryBuilder('user')
+    .innerJoin('user.linkedAccounts', 'linkedAccount')
+    .where('LOWER(linkedAccount.username) = :username', { username })
+    .andWhere('user.jellyfinUserId IS NULL')
+    .getMany();
+  if (candidates.length !== 1) {
+    return null;
+  }
+
+  const user = candidates[0];
+  user.jellyfinUserId = jellyfinUserId;
+  user.jellyfinUsername = jellyfinUsername ?? null;
+  user.userType =
+    mediaServerType === MediaServerType.JELLYFIN
+      ? UserType.JELLYFIN
+      : UserType.EMBY;
+  await userRepository.save(user);
+
+  logger.info('Linked Jellyfin account to existing OIDC user', {
+    label: 'Auth',
+    userId: user.id,
+    jellyfinUsername,
+  });
+  return user;
+};
+
 authRoutes.post('/jellyfin', async (req, res, next) => {
   const settings = getSettings();
   const userRepository = getRepository(User);
@@ -346,6 +397,10 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
     user = await userRepository.findOne({
       where: { jellyfinUserId: account.User.Id },
     });
+    user ??= await linkOidcUserOnJellyfinLogin(
+      account.User.Id,
+      account.User.Name
+    );
 
     const missingAdminUser = !user && !(await userRepository.count());
     if (
@@ -760,6 +815,10 @@ authRoutes.post(
       let user = await userRepository.findOne({
         where: { jellyfinUserId: account.User.Id },
       });
+      user ??= await linkOidcUserOnJellyfinLogin(
+        account.User.Id,
+        account.User.Name
+      );
 
       const deviceId = Buffer.from(
         `BOT_seerr_${account.User.Name ?? ''}`
@@ -901,6 +960,477 @@ authRoutes.post('/local', async (req, res, next) => {
     });
   }
 });
+
+const getOidcRedirectUrl = (req: Request) => {
+  const returnUrl =
+    typeof req.query.returnUrl === 'string' ? req.query.returnUrl : '/login';
+  return new URL(
+    returnUrl,
+    getSettings().main.applicationUrl || `${req.protocol}://${req.headers.host}`
+  );
+};
+
+/**
+ * Links the Jellyfin account matching an SSO identity so that media-server
+ * features (requests, the Jellyfin Enhanced plugin) work for OIDC users. The
+ * Jellyfin users here carry no email, so match on the username — the Kanidm
+ * `preferred_username` mirrors the Jellyfin username.
+ */
+const linkJellyfinAccountOnOidcLogin = async (
+  user: User,
+  preferredUsername?: string
+): Promise<void> => {
+  const username = preferredUsername?.trim().toLowerCase();
+  if (!username) {
+    return;
+  }
+
+  const settings = getSettings();
+  if (
+    (settings.main.mediaServerType !== MediaServerType.JELLYFIN &&
+      settings.main.mediaServerType !== MediaServerType.EMBY) ||
+    !settings.jellyfin.apiKey ||
+    !settings.jellyfin.ip
+  ) {
+    return;
+  }
+
+  const userRepository = getRepository(User);
+  const admin = await userRepository.findOne({
+    where: { id: 1 },
+    select: ['id', 'jellyfinDeviceId', 'jellyfinUserId'],
+    order: { id: 'ASC' },
+  });
+
+  const jellyfinClient = new JellyfinAPI(
+    getHostname(),
+    settings.jellyfin.apiKey,
+    admin?.jellyfinDeviceId ?? 'BOT_seerr'
+  );
+  jellyfinClient.setUserId(admin?.jellyfinUserId ?? '');
+
+  const { users } = await jellyfinClient.getUsers();
+  const match = users.find((u) => u.Name?.trim().toLowerCase() === username);
+  if (!match) {
+    return;
+  }
+
+  // Never steal a Jellyfin account that another Seerr user already owns.
+  const existing = await userRepository.findOne({
+    where: { jellyfinUserId: match.Id },
+  });
+  if (existing && existing.id !== user.id) {
+    return;
+  }
+
+  user.jellyfinUserId = match.Id;
+  user.jellyfinUsername = match.Name;
+  user.userType = UserType.JELLYFIN;
+  await userRepository.save(user);
+};
+
+const OIDC_STATE_KEY = 'oidc-state';
+const OIDC_CODE_VERIFIER_KEY = 'oidc-code-verifier';
+
+authRoutes.get('/oidc/login/:slug', async (req, res, next) => {
+  const settings = getSettings();
+  const provider = settings.oidc.providers.find(
+    (p) => p.slug === req.params.slug
+  );
+
+  if (!settings.main.oidcLogin || !provider) {
+    return next({
+      status: 403,
+      error: ApiErrorCode.Unauthorized,
+    });
+  }
+
+  let config: openIdClient.Configuration;
+  try {
+    config = await openIdClient.discovery(
+      new URL(provider.issuerUrl),
+      provider.clientId,
+      provider.clientSecret,
+      undefined,
+      {
+        execute:
+          process.env.OIDC_ALLOW_INSECURE === 'true'
+            ? [openIdClient.allowInsecureRequests]
+            : [],
+      }
+    );
+  } catch (error) {
+    logger.error('Failed OIDC provider discovery', {
+      label: 'Auth',
+      provider: provider.name,
+      ip: req.ip,
+      error: error instanceof Error ? error.message : 'Unknown error',
+    });
+    return next({
+      status: 500,
+      error: ApiErrorCode.OidcProviderDiscoveryFailed,
+    });
+  }
+
+  // Use of PKCE is backwards compatible even if the AS doesn't support it.
+  const code_verifier = openIdClient.randomPKCECodeVerifier();
+  const code_challenge =
+    await openIdClient.calculatePKCECodeChallenge(code_verifier);
+  res.cookie(OIDC_CODE_VERIFIER_KEY, code_verifier, {
+    httpOnly: true,
+    secure: req.protocol === 'https',
+    signed: true,
+    sameSite: 'strict',
+  });
+
+  const callbackUrl = getOidcRedirectUrl(req);
+
+  const parameters: Record<string, string> = {
+    redirect_uri: callbackUrl.toString(),
+    scope: provider.scopes ?? 'openid profile email',
+    code_challenge,
+    code_challenge_method: 'S256',
+  };
+
+  // State prevents CSRF attacks
+  const state = openIdClient.randomState();
+  parameters.state = state;
+  res.cookie(OIDC_STATE_KEY, state, {
+    httpOnly: true,
+    secure: req.protocol === 'https',
+    signed: true,
+    sameSite: 'strict',
+  });
+
+  let redirectUrl: URL;
+  try {
+    redirectUrl = openIdClient.buildAuthorizationUrl(config, parameters);
+  } catch (error) {
+    logger.error('Failed to build OIDC authorization URL', {
+      label: 'Auth',
+      provider: provider.name,
+      ip: req.ip,
+      error: error instanceof Error ? error.message : 'Unknown error',
+    });
+    return next({
+      status: 500,
+      error: ApiErrorCode.OidcAuthorizationFailed,
+    });
+  }
+
+  return res.status(200).json({
+    redirectUrl,
+  });
+});
+
+authRoutes.post(
+  '/oidc/callback/:slug',
+  async (
+    req: Request<{ slug: string }, never, { callbackUrl: string }>,
+    res,
+    next
+  ) => {
+    const settings = getSettings();
+    const provider = settings.oidc.providers.find(
+      (p) => p.slug === req.params.slug
+    );
+
+    if (!settings.main.oidcLogin || !provider) {
+      return next({
+        status: 403,
+        error: ApiErrorCode.Unauthorized,
+      });
+    }
+
+    let config: openIdClient.Configuration;
+    try {
+      config = await openIdClient.discovery(
+        new URL(provider.issuerUrl),
+        provider.clientId,
+        provider.clientSecret,
+        undefined,
+        {
+          execute:
+            process.env.OIDC_ALLOW_INSECURE === 'true'
+              ? [openIdClient.allowInsecureRequests]
+              : [],
+        }
+      );
+    } catch (error) {
+      logger.error('Failed OIDC provider discovery', {
+        label: 'Auth',
+        provider: provider.name,
+        ip: req.ip,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+      return next({
+        status: 500,
+        error: ApiErrorCode.OidcProviderDiscoveryFailed,
+      });
+    }
+
+    const pkceCodeVerifier: string | undefined =
+      req.signedCookies[OIDC_CODE_VERIFIER_KEY];
+    const expectedState: string | undefined = req.signedCookies[OIDC_STATE_KEY];
+
+    if (!pkceCodeVerifier || !expectedState) {
+      logger.warn('Rejected OIDC callback without correlation cookies', {
+        label: 'Auth',
+        provider: provider.slug,
+        ip: req.ip,
+      });
+      return next({
+        status: 400,
+        error: ApiErrorCode.OidcAuthorizationFailed,
+      });
+    }
+
+    res.clearCookie(OIDC_CODE_VERIFIER_KEY);
+    res.clearCookie(OIDC_STATE_KEY);
+
+    const redirectUrl = new URL(req.body.callbackUrl);
+
+    let tokens: openIdClient.TokenEndpointResponse &
+      openIdClient.TokenEndpointResponseHelpers;
+    try {
+      tokens = await openIdClient.authorizationCodeGrant(config, redirectUrl, {
+        pkceCodeVerifier,
+        expectedState,
+      });
+    } catch (error) {
+      logger.error('Failed OIDC authorization code grant', {
+        label: 'Auth',
+        provider: provider.name,
+        ip: req.ip,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+      return next({
+        status: 500,
+        error: ApiErrorCode.OidcAuthorizationFailed,
+      });
+    }
+
+    const claims = tokens.claims();
+    if (claims == null) {
+      logger.info('Failed OIDC login attempt', {
+        cause:
+          'Missing ID token in response. Provider does not support OpenID Connect.',
+        ip: req.ip,
+        provider: provider.name,
+      });
+
+      return next({
+        status: 500,
+        error: ApiErrorCode.OidcAuthorizationFailed,
+      });
+    }
+
+    const requiredClaims = (provider.requiredClaims ?? '')
+      .split(' ')
+      .filter((s) => !!s);
+
+    let fullUserInfo: openIdClient.IDToken & openIdClient.UserInfoResponse =
+      claims;
+
+    if (config.serverMetadata().userinfo_endpoint) {
+      try {
+        const userInfo = await openIdClient.fetchUserInfo(
+          config,
+          tokens.access_token,
+          claims.sub
+        );
+        fullUserInfo = { ...claims, ...userInfo };
+      } catch (error) {
+        logger.error('Failed to fetch OIDC user info', {
+          label: 'Auth',
+          provider: provider.name,
+          ip: req.ip,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+        return next({
+          status: 500,
+          error: ApiErrorCode.OidcAuthorizationFailed,
+        });
+      }
+    }
+
+    // Validate that user meets required claims
+    const hasRequiredClaims = requiredClaims.every((claim) => {
+      const value = fullUserInfo[claim];
+      return value === true;
+    });
+
+    if (!hasRequiredClaims) {
+      logger.info('Failed OIDC login attempt', {
+        cause: 'Failed to validate required claims',
+        ip: req.ip,
+        requiredClaims: provider.requiredClaims,
+      });
+      return next({
+        status: 403,
+        error: ApiErrorCode.Unauthorized,
+      });
+    }
+
+    // Grant ADMIN to members of the provider's configured admin groups. The
+    // groups claim is only present when the `groups` scope was requested (and
+    // the provider released it), so an empty claim simply means no elevation.
+    const adminGroups = (provider.adminGroups ?? '')
+      .split(' ')
+      .filter((s) => !!s);
+    const groupsClaim = (fullUserInfo as unknown as Record<string, unknown>)[
+      'groups'
+    ];
+    const userGroups = Array.isArray(groupsClaim)
+      ? groupsClaim.filter((g): g is string => typeof g === 'string')
+      : [];
+    const isAdmin =
+      adminGroups.length > 0 && userGroups.some((g) => adminGroups.includes(g));
+
+    // Map identifier to linked account
+    const userRepository = getRepository(User);
+    const linkedAccountsRepository = getRepository(LinkedAccount);
+
+    const linkedAccount = await linkedAccountsRepository.findOne({
+      relations: {
+        user: true,
+      },
+      where: {
+        provider: provider.slug,
+        sub: fullUserInfo.sub,
+      },
+    });
+    let user = linkedAccount?.user;
+
+    // If there is already a user logged in, handle account linking
+    if (req.user != null) {
+      // Check if this OIDC account is already linked to a different user
+      if (linkedAccount != null && linkedAccount.user.id !== req.user.id) {
+        logger.warn('Failed OIDC account linking attempt', {
+          cause: 'Account is already linked to a different user',
+          ip: req.ip,
+          provider: provider.slug,
+          currentUserId: req.user.id,
+          linkedUserId: linkedAccount.user.id,
+        });
+        return next({
+          status: 409,
+          error: ApiErrorCode.OidcAccountAlreadyLinked,
+        });
+      }
+
+      // If no linked account exists, link the account
+      if (linkedAccount == null) {
+        const newLinkedAccount = new LinkedAccount({
+          user: req.user,
+          provider: provider.slug,
+          sub: fullUserInfo.sub,
+          username: fullUserInfo.preferred_username ?? req.user.displayName,
+        });
+
+        await linkedAccountsRepository.save(newLinkedAccount);
+      }
+
+      if (isAdmin && !req.user.hasPermission(Permission.ADMIN)) {
+        req.user.permissions |= Permission.ADMIN;
+        await userRepository.save(req.user);
+      }
+
+      return res.sendStatus(204);
+    }
+
+    // Create user if one doesn't already exist
+    if (!user && fullUserInfo.email != null && provider.newUserLogin) {
+      const normalizedEmail = fullUserInfo.email.trim().toLowerCase();
+
+      // Check if a user with this email already exists
+      const existingUser = await userRepository.findOne({
+        where: { email: normalizedEmail },
+      });
+
+      if (existingUser) {
+        return next({
+          status: 403,
+          error: ApiErrorCode.Unauthorized,
+        });
+      }
+
+      logger.info(`Creating user for ${normalizedEmail}`, {
+        ip: req.ip,
+        email: normalizedEmail,
+      });
+
+      const avatar =
+        fullUserInfo.picture ??
+        gravatarUrl(normalizedEmail, { default: 'mm', size: 200 });
+
+      user = new User({
+        avatar: avatar,
+        username: fullUserInfo.preferred_username,
+        email: normalizedEmail,
+        permissions: isAdmin
+          ? Permission.ADMIN
+          : settings.main.defaultPermissions,
+        plexToken: '',
+        userType: UserType.LOCAL,
+      });
+
+      const linkedAccount = new LinkedAccount({
+        user,
+        provider: provider.slug,
+        sub: fullUserInfo.sub,
+        username: fullUserInfo.preferred_username ?? fullUserInfo.email,
+      });
+
+      user.linkedAccounts = [linkedAccount];
+      await userRepository.save(user);
+    }
+
+    if (!user) {
+      logger.debug('Failed OIDC sign-up attempt', {
+        cause: provider.newUserLogin
+          ? 'User did not have an account, and was missing an associated email address.'
+          : 'User did not have an account, and new user login was disabled.',
+      });
+      return next({
+        status: provider.newUserLogin ? 400 : 403,
+        error: provider.newUserLogin
+          ? ApiErrorCode.OidcMissingEmail
+          : ApiErrorCode.Unauthorized,
+      });
+    }
+
+    // Elevate an existing account when it belongs to an admin group. Only ever
+    // grants, never revokes, so a manual admin promotion is not undone.
+    if (isAdmin && !user.hasPermission(Permission.ADMIN)) {
+      user.permissions |= Permission.ADMIN;
+      await userRepository.save(user);
+    }
+
+    // Link the matching Jellyfin account so media-server features (requests,
+    // the Jellyfin plugin) work for SSO users. A failure must not block login.
+    if (!user.jellyfinUserId) {
+      try {
+        await linkJellyfinAccountOnOidcLogin(
+          user,
+          fullUserInfo.preferred_username
+        );
+      } catch (error) {
+        logger.warn('Failed to link Jellyfin account on OIDC login', {
+          label: 'Auth',
+          provider: provider.slug,
+          userId: user.id,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        });
+      }
+    }
+
+    await saveUserSession(req, user.id);
+
+    // Success!
+    return res.sendStatus(204);
+  }
+);
 
 authRoutes.post('/logout', async (req, res, next) => {
   try {
